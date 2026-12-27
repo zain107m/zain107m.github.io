@@ -1020,5 +1020,8 @@ window.PORTFOLIO_DATA = {
         "ar": "خريج تدريب Arc Plan"
       }
     }
-  ]
+  ],
+  "security": {
+    "passcodeHash": "7166905720bd874fbfa50dcdbd081bfafcc1d4fefe21c3afaf994d7fe2fb699b"
+  }
 };
