@@ -10,6 +10,7 @@
 
 (function () {
   const GH_SETTINGS_KEY = "zain_portfolio_gh_settings_v1";
+  const PASS_SESSION_KEY = "zain_studio_pass_ok_v1";
 
   let activeTab = "projects";
   let editingProjectId = null;
@@ -58,6 +59,80 @@
     return btoa(binary);
   }
 
+  /* Pure-JS SHA-256 fallback so hashing works identically on https://, localhost, and file:// */
+  function sha256Fallback(ascii) {
+    function rightRotate(v, amt) { return (v >>> amt) | (v << (32 - amt)); }
+    const mathPow = Math.pow;
+    const maxWord = mathPow(2, 32);
+    let result = "";
+    const words = [];
+    const bytes = new TextEncoder().encode(ascii);
+    const asciiBitLength = bytes.length * 8;
+    const hash = [];
+    const k = [];
+    let primeCounter = 0;
+    const isComposite = {};
+    for (let candidate = 2; primeCounter < 64; candidate++) {
+      if (!isComposite[candidate]) {
+        for (let i = 0; i < 313; i += candidate) isComposite[i] = candidate;
+        hash[primeCounter] = (mathPow(candidate, 0.5) * maxWord) | 0;
+        k[primeCounter++] = (mathPow(candidate, 1 / 3) * maxWord) | 0;
+      }
+    }
+    const padded = Array.from(bytes);
+    padded.push(0x80);
+    while ((padded.length % 64) !== 56) padded.push(0);
+    for (let i = 0; i < padded.length; i++) {
+      words[i >> 2] |= padded[i] << ((3 - (i % 4)) * 8);
+    }
+    words[words.length] = (asciiBitLength / maxWord) | 0;
+    words[words.length] = asciiBitLength | 0;
+    for (let j = 0; j < words.length; ) {
+      const w = words.slice(j, (j += 16));
+      const oldHash = hash.slice(0);
+      for (let i = 0; i < 64; i++) {
+        const w15 = w[i - 15], w2 = w[i - 2];
+        const a = hash[0], e = hash[4];
+        const temp1 = hash[7] + (rightRotate(e, 6) ^ rightRotate(e, 11) ^ rightRotate(e, 25)) + ((e & hash[5]) ^ (~e & hash[6])) + k[i] +
+          (w[i] = i < 16 ? w[i] : (w[i - 16] + (rightRotate(w15, 7) ^ rightRotate(w15, 18) ^ (w15 >>> 3)) + w[i - 7] + (rightRotate(w2, 17) ^ rightRotate(w2, 19) ^ (w2 >>> 10))) | 0);
+        const temp2 = (rightRotate(a, 2) ^ rightRotate(a, 13) ^ rightRotate(a, 22)) + ((a & hash[1]) ^ (a & hash[2]) ^ (hash[1] & hash[2]));
+        hash.unshift((temp1 + temp2) | 0);
+        hash[4] = (hash[4] + temp1) | 0;
+        hash.pop();
+      }
+      for (let i = 0; i < 8; i++) hash[i] = (hash[i] + oldHash[i]) | 0;
+    }
+    for (let i = 0; i < 8; i++) {
+      for (let j = 3; j >= 0; j--) {
+        const b = (hash[i] >> (j * 8)) & 255;
+        result += (b < 16 ? "0" : "") + b.toString(16);
+      }
+    }
+    return result;
+  }
+
+  async function sha256Hex(text) {
+    const str = String(text || "");
+    if (window.crypto && window.crypto.subtle) {
+      try {
+        const buf = await window.crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+        return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+      } catch (e) {}
+    }
+    return sha256Fallback(str);
+  }
+
+  function getPasscodeHash() {
+    const data = window.ZainPortfolio ? window.ZainPortfolio.getData() : null;
+    return (data && data.security && data.security.passcodeHash) || "";
+  }
+
+  function isLocked() {
+    const hash = getPasscodeHash();
+    if (!hash) return false;
+    return sessionStorage.getItem(PASS_SESSION_KEY) !== hash;
+  }
+
   function loadGhSettings() {
     try {
       const raw = localStorage.getItem(GH_SETTINGS_KEY);
@@ -99,13 +174,71 @@
     return !!(drawer && drawer.classList.contains("open"));
   }
 
+  function renderLockScreen(container) {
+    const ar = isAr();
+    const tabsBar = document.querySelector(".drawer-tabs");
+    if (tabsBar) tabsBar.style.display = "none";
+
+    container.innerHTML = `
+      <div style="max-width:380px;margin:48px auto 0;text-align:center;">
+        <div style="width:62px;height:62px;margin:0 auto 18px;border-radius:18px;background:var(--brand-gradient);display:grid;place-items:center;box-shadow:0 12px 32px var(--accent-glow);">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        </div>
+        <h3 style="margin:0 0 8px;font-size:1.3rem;font-weight:800;">
+          ${ar ? "لوحة التحكم مقفولة بكلمة سر" : "Studio Locked"}
+        </h3>
+        <p style="margin:0 0 22px;font-size:0.88rem;color:var(--text-muted);line-height:1.65;">
+          ${ar ? "أدخل الـ Passcode الخاص بك لفتح أدوات تعديل البورتفوليو." : "Enter your Studio passcode to access portfolio editing tools."}
+        </p>
+
+        <form id="studioUnlockForm" style="text-align:start;">
+          <div class="form-group">
+            <label for="studioUnlockInput">${ar ? "كلمة السر (Passcode)" : "Passcode"}</label>
+            <input type="password" id="studioUnlockInput" class="form-control" autocomplete="off" required placeholder="••••••••" />
+          </div>
+          <div id="studioUnlockError" style="color:#fca5a5;font-size:0.83rem;font-weight:700;margin:-6px 0 12px;min-height:18px;"></div>
+          <button type="submit" class="btn btn-primary" style="width:100%;">
+            ${ar ? "فتح لوحة Studio 🔓" : "Unlock Studio 🔓"}
+          </button>
+        </form>
+      </div>
+    `;
+
+    const inputEl = document.getElementById("studioUnlockInput");
+    if (inputEl) setTimeout(() => inputEl.focus(), 60);
+
+    document.getElementById("studioUnlockForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const entered = document.getElementById("studioUnlockInput").value;
+      const enteredHash = await sha256Hex(entered);
+      const expectedHash = getPasscodeHash();
+      if (enteredHash === expectedHash) {
+        sessionStorage.setItem(PASS_SESSION_KEY, expectedHash);
+        window.ZainPortfolio.showToast(ar ? "تم فتح لوحة التحكم بنجاح!" : "Studio unlocked!");
+        render();
+      } else {
+        const err = document.getElementById("studioUnlockError");
+        if (err) err.textContent = ar ? "كلمة السر غير صحيحة، حاول مرة أخرى." : "Incorrect passcode. Please try again.";
+        inputEl.value = "";
+        inputEl.focus();
+      }
+    });
+  }
+
   function render() {
+    const content = document.getElementById("studioContent");
+    if (!content) return;
+
+    const tabsBar = document.querySelector(".drawer-tabs");
+    if (isLocked()) {
+      renderLockScreen(content);
+      return;
+    }
+    if (tabsBar) tabsBar.style.display = "flex";
+
     document.querySelectorAll(".drawer-tab").forEach((btn) => {
       btn.classList.toggle("active", btn.getAttribute("data-studio-tab") === activeTab);
     });
-
-    const content = document.getElementById("studioContent");
-    if (!content) return;
 
     if (activeTab === "projects") renderProjectsTab(content);
     else if (activeTab === "profile") renderProfileTab(content);
@@ -864,6 +997,45 @@
       ${ghStatusHtml ? `<div class="github-status-box ${ghStatusKind}">${ghStatusHtml}</div>` : ""}
 
       <hr class="studio-divider" />
+      <h4 style="margin:0 0 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <span>${ar ? "🔒 حماية لوحة Studio بكلمة سر (Passcode)" : "🔒 Studio Passcode Lock"}</span>
+        <span class="studio-badge-pending" style="${getPasscodeHash() ? "border-color:rgba(52,211,153,0.45);color:#6ee7b7;background:rgba(52,211,153,0.1);" : ""}">
+          ${getPasscodeHash() ? (ar ? "مفعّل ✓" : "Protected ✓") : (ar ? "غير مفعّل" : "Not Set")}
+        </span>
+      </h4>
+      <p style="margin:0 0 12px;font-size:0.8rem;color:var(--text-muted);line-height:1.6;">
+        ${
+          ar
+            ? "اختار كلمة سر خاصة بيك (بتتشفّر تلقائياً بـ SHA-256 ومحدش يقدر يقرأها حتى من GitHub). بعد حفظها، اضغط <strong>نشر التعديلات على GitHub</strong> فوق عشان القفل يتفعّل أونلاين."
+            : "Set your own private passcode (stored only as a SHA-256 hash — unreadable even on GitHub). Click <strong>Publish Changes to GitHub</strong> above to activate it live."
+        }
+      </p>
+
+      <form id="passcodeSetupForm" class="studio-mini-card" style="padding:14px;">
+        <div class="form-grid">
+          <div class="form-group" style="margin-bottom:10px;">
+            <label for="newPasscodeInput">${ar ? "كلمة السر الجديدة" : "New Passcode"}</label>
+            <input type="password" id="newPasscodeInput" class="form-control" minlength="4" required placeholder="4+ chars" />
+          </div>
+          <div class="form-group" style="margin-bottom:10px;">
+            <label for="confirmPasscodeInput">${ar ? "تأكيد كلمة السر" : "Confirm Passcode"}</label>
+            <input type="password" id="confirmPasscodeInput" class="form-control" minlength="4" required placeholder="4+ chars" />
+          </div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <button type="submit" class="btn btn-primary btn-sm">
+            ${getPasscodeHash() ? (ar ? "تحديث كلمة السر" : "Update Passcode") : (ar ? "تفعيل القفل بكلمة سر" : "Enable Passcode Lock")}
+          </button>
+          ${
+            getPasscodeHash()
+              ? `<button type="button" class="btn btn-secondary btn-sm" id="lockStudioNowBtn">${ar ? "🔒 قفل الآن" : "🔒 Lock Now"}</button>
+                 <button type="button" class="btn btn-ghost btn-sm" id="removePasscodeBtn">${ar ? "إزالة القفل" : "Remove Lock"}</button>`
+              : ""
+          }
+        </div>
+      </form>
+
+      <hr class="studio-divider" />
       <h4 style="margin:0 0 10px;">${ar ? "أدوات إضافية والنسخ الاحتياطي" : "Preview & Backup Tools"}</h4>
 
       <div style="display:flex;flex-direction:column;gap:10px;">
@@ -976,6 +1148,48 @@
       }
       render();
     });
+
+    document.getElementById("passcodeSetupForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const p1 = document.getElementById("newPasscodeInput").value;
+      const p2 = document.getElementById("confirmPasscodeInput").value;
+      if (p1.length < 4) {
+        window.ZainPortfolio.showToast(ar ? "كلمة السر لازم تكون ٤ حروف أو أرقام على الأقل" : "Passcode must be at least 4 characters");
+        return;
+      }
+      if (p1 !== p2) {
+        window.ZainPortfolio.showToast(ar ? "كلمتا السر غير متطابقتين!" : "Passcodes do not match!");
+        return;
+      }
+      const hash = await sha256Hex(p1);
+      const nextData = window.ZainPortfolio.getData();
+      nextData.security = { ...(nextData.security || {}), passcodeHash: hash };
+      sessionStorage.setItem(PASS_SESSION_KEY, hash);
+      window.ZainPortfolio.setData(nextData);
+      window.ZainPortfolio.showToast(ar ? "تم حفظ القفل! اضغط (نشر على GitHub) لتفعيله أونلاين" : "Passcode saved! Click Publish to GitHub to activate online");
+      render();
+    });
+
+    const lockNowBtn = document.getElementById("lockStudioNowBtn");
+    if (lockNowBtn) {
+      lockNowBtn.addEventListener("click", () => {
+        sessionStorage.removeItem(PASS_SESSION_KEY);
+        window.ZainPortfolio.showToast(ar ? "تم قفل لوحة التحكم" : "Studio locked");
+        render();
+      });
+    }
+
+    const removePassBtn = document.getElementById("removePasscodeBtn");
+    if (removePassBtn) {
+      removePassBtn.addEventListener("click", () => {
+        const nextData = window.ZainPortfolio.getData();
+        if (nextData.security) delete nextData.security.passcodeHash;
+        sessionStorage.removeItem(PASS_SESSION_KEY);
+        window.ZainPortfolio.setData(nextData);
+        window.ZainPortfolio.showToast(ar ? "تمت إزالة القفل (اضغط نشر على GitHub للتثبيت)" : "Passcode removed (Publish to GitHub to sync)");
+        render();
+      });
+    }
 
     document.getElementById("toggleVisitorPreviewBtn").addEventListener("click", () => {
       document.body.classList.toggle("visitor-mode");
